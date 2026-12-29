@@ -1,30 +1,43 @@
+import html
 import json
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlparse
 import requests
 
 MAX_BYTES = 19 * 1024 * 1024
+APOD_URL = "https://science.nasa.gov/wp-json/wp/v2/apod-basic?per_page=1"
 
-api_key = os.environ["NASA_API_KEY"]
+
+def clean_html(text: str) -> str:
+    text = re.sub(r"<br\s*/?>", "\n", text or "", flags=re.I)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 webhook = os.environ["NASA_DISCORD_WEBHOOK"]
 
-r = requests.get(
-    "https://api.nasa.gov/planetary/apod",
-    params={"api_key": api_key, "thumbs": "true"},
-    timeout=30,
-)
+r = requests.get(APOD_URL, timeout=30)
 r.raise_for_status()
-data = r.json()
+payload_list = r.json()
+data = payload_list[0] if isinstance(payload_list, list) else payload_list
 
-title = data.get("title", "NASA Astronomy Picture of the Day")
-desc = (data.get("explanation") or "").strip()
+title = clean_html(data.get("title") or "NASA Astronomy Picture of the Day")
+desc = clean_html(data.get("explanation") or "")
+desc = re.sub(r"^Explanation:\s*", "", desc, flags=re.I)
+for marker in ("\nJigsaw Challenge:", "\nTomorrow's picture:"):
+    if marker in desc:
+        desc = desc.split(marker, 1)[0].strip()
 if len(desc) > 4000:
     desc = desc[:3997] + "..."
 
+credit = clean_html(data.get("copyright") or data.get("credit") or "")
 footer_parts = [data.get("date", "")]
-if data.get("copyright"):
-    footer_parts.append(f"© {data['copyright'].strip()}")
+if credit:
+    footer_parts.append(f"© {credit}")
 
 embed = {
     "title": f"🌌 {title}",
@@ -36,11 +49,18 @@ embed = {
 media_type = data.get("media_type", "image")
 
 if media_type == "image":
+    hdurl = data.get("hdurl") or ""
     candidates = []
-    for key in ("hdurl", "url"):
-        u = data.get(key)
-        if u and u not in candidates:
-            candidates.append(u)
+    if hdurl:
+        candidates.append(hdurl)
+        if "assets.science.nasa.gov/content/dam/" in hdurl:
+            candidates.append(
+                hdurl.replace(
+                    "assets.science.nasa.gov/content/dam/",
+                    "assets.science.nasa.gov/dynamicimage/",
+                )
+                + "?w=2048&fit=clip"
+            )
 
     uploaded = False
     for img_url in candidates:
@@ -67,13 +87,13 @@ if media_type == "image":
         uploaded = True
         break
 
-    if not uploaded and candidates:
-        embed["image"] = {"url": candidates[0]}
+    if not uploaded and hdurl:
+        embed["image"] = {"url": hdurl}
         res = requests.post(webhook, json={"embeds": [embed]}, timeout=30)
         res.raise_for_status()
+    elif not uploaded:
+        raise RuntimeError("APOD görsel adresi bulunamadı.")
 else:
-    video_url = data.get("url", "")
-    if data.get("thumbnail_url"):
-        embed["image"] = {"url": data["thumbnail_url"]}
+    video_url = data.get("url") or data.get("permalink") or ""
     res = requests.post(webhook, json={"content": video_url, "embeds": [embed]}, timeout=30)
     res.raise_for_status()
